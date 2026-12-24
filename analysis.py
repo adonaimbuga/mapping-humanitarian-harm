@@ -1,5 +1,5 @@
 """
-Mapping Humanitarian Harm - v1.0
+Mapping Humanitarian Harm - v1.2
 Organized violence (UCDP GED v26.1) and forced displacement (UNHCR) for Nigeria, Sudan, Ethiopia, 2015-2025.
 
 Run from the project root:   python analysis.py
@@ -26,6 +26,7 @@ COUNTRIES = {"Nigeria": "NGA", "Sudan": "SDN", "Ethiopia": "ETH"}   # UCDP name 
 UNHCR_CODES = {"Nigeria": ["NGA", "NIG"], "Sudan": ["SDN", "SUD"], "Ethiopia": ["ETH"]}
 DARK = False   # set True and re-run for dark-background LinkedIn versions (files get a _dark suffix)
 START, END = 2015, 2025
+PERIODS = {"2015-2019": (2015, 2019), "2021-2025": (2021, 2025)}
 UCDP_SRC = "UCDP GED v26.1 (Uppsala Conflict Data Program)"
 UNHCR_SRC = "UNHCR Refugee Data Finder"
 COLORS = ({"Nigeria": "#3ddc97", "Sudan": "#ff8a3d", "Ethiopia": "#6ea8fe"} if DARK else
@@ -78,18 +79,45 @@ not_found = [c for c in COUNTRIES if c not in set(ged["country"])]
 assert not not_found, f"Country names not found in UCDP: {not_found}"
 print("Full UCDP dataset:", ged.shape)
 
-df = ged[ged["country"].isin(COUNTRIES) & ged["year"].between(START, END)].copy()
+df = ged[ged["country"].isin(COUNTRIES)].copy()
+# Coerce analysis fields before filtering/comparison; malformed values become missing, not strings.
+NUMERIC_COLS = ["year", "type_of_violence", "best", "low", "high", "deaths_civilians",
+                "event_clarity", "where_prec", "date_prec", "latitude", "longitude"]
+for col in NUMERIC_COLS:
+    if col in df.columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+df = df[df["year"].between(START, END)].copy()
 print("Filtered:", df.shape)
 print(df.groupby("country").size())
 
 # ============================================================
-# 2. UCDP DATA QUALITY (flag, never delete)
+# 2. UCDP DATA QUALITY (flag, export, never silently discard)
 # ============================================================
-df["clean"] = (df["date_prec"] == 1) & (df["event_clarity"] == 1)   # exact date AND high clarity
+df["clean"] = (df["date_prec"] == 1) & (df["event_clarity"] == 1)  # project-defined robustness subset
+low_gt_best = df["low"] > df["best"]
+best_gt_high = df["best"] > df["high"]
+invalid_range = low_gt_best | best_gt_high
+
+# Export every record with an internally inconsistent fatality estimate range.
+validation_cols = [c for c in ["id", "country", "year", "date_start", "date_end", "date_prec",
+                               "event_clarity", "where_prec", "adm_1", "adm_2", "latitude", "longitude",
+                               "type_of_violence", "dyad_name", "side_a", "side_b", "low", "best", "high",
+                               "deaths_civilians"] if c in df.columns]
+validation = df.loc[invalid_range, validation_cols].copy()
+validation["low_gt_best"] = low_gt_best.loc[invalid_range].to_numpy()
+validation["best_gt_high"] = best_gt_high.loc[invalid_range].to_numpy()
+validation["fatality_range_invalid"] = True
+validation.to_csv(PROCESSED / "fatality_estimate_validation.csv", index=False)
+
+# A valid interval must satisfy low <= best <= high. Keep all best estimates for event totals,
+# but calculate interval endpoints only from records whose ranges pass this check.
+df["valid_fatality_range"] = ~invalid_range & df[["low", "best", "high"]].notna().all(axis=1)
 quality = {
     "duplicate_ids": int(df["id"].duplicated().sum()),
-    "low_gt_best": int((df["low"] > df["best"]).sum()),
-    "best_gt_high": int((df["best"] > df["high"]).sum()),
+    "low_gt_best": int(low_gt_best.sum()),
+    "best_gt_high": int(best_gt_high.sum()),
+    "invalid_range_records_union": int(invalid_range.sum()),
+    "valid_range_records": int(df["valid_fatality_range"].sum()),
     "clarity2_share": float((df["event_clarity"] == 2).mean()),
     "coarse_location_share": float((df["where_prec"] >= 4).mean()),
     "inexact_date_share": float((df["date_prec"] > 1).mean()),
@@ -98,24 +126,31 @@ quality = {
 print("\n--- UCDP data quality ---")
 for k, v in quality.items():
     print(f"{k}: {v:.3f}" if isinstance(v, float) else f"{k}: {v}")
+print(f"Fatality validation report: {len(validation):,} records -> {PROCESSED / 'fatality_estimate_validation.csv'}")
 
 # ============================================================
 # 3. UCDP YEARLY TABLES
 # ============================================================
 full_index = pd.MultiIndex.from_product([list(COUNTRIES), range(START, END + 1)], names=["country", "year"])
 main = df.groupby(["country", "year"]).agg(
-    events=("id", "count"), deaths_best=("best", "sum"), deaths_low=("low", "sum"),
-    deaths_high=("high", "sum"), civilian_deaths_best=("deaths_civilians", "sum"))
+    events=("id", "count"), deaths_best=("best", "sum"),
+    civilian_deaths_best=("deaths_civilians", "sum"))
+valid_ranges = df[df["valid_fatality_range"]].groupby(["country", "year"]).agg(
+    deaths_low_valid_range=("low", "sum"), deaths_high_valid_range=("high", "sum"),
+    deaths_best_valid_range=("best", "sum"), valid_range_events=("id", "count"))
 clean = df[df["clean"]].groupby(["country", "year"]).agg(
     events_clean=("id", "count"), deaths_best_clean=("best", "sum"))
-yearly = main.join(clean, how="outer").reindex(full_index).fillna(0).astype(int).reset_index()
+yearly = (main.join(valid_ranges, how="outer").join(clean, how="outer")
+          .reindex(full_index).fillna(0).reset_index())
+count_cols = ["events", "valid_range_events", "events_clean"]
+for col in count_cols:
+    yearly[col] = yearly[col].astype(int)
 print("\n--- UCDP yearly summary ---")
 print(yearly.to_string(index=False))
 yearly.to_csv(PROCESSED / "ucdp_yearly.csv", index=False)
-
 by_type = df.groupby(["country", "year", "type_of_violence"])["best"].sum().reset_index()
 by_type["violence_type"] = by_type["type_of_violence"].map(
-    {1: "State-based", 2: "Non-state", 3: "One-sided (vs civilians)"})
+    {1: "State-based", 2: "Non-state", 3: "One-sided violence against civilians"})
 
 # Biggest events in each country's peak-death year: is one year driven by a few events?
 top_cols = [c for c in ["id", "country", "year", "date_start", "date_end", "date_prec", "event_clarity",
@@ -136,7 +171,63 @@ for c in COUNTRIES:
 pd.concat(top_frames).to_csv(PROCESSED / "top_events_peak_years.csv", index=False)
 
 # ============================================================
-# 4. UNHCR DISPLACEMENT (API -> cache -> optional manual CSV)
+# 4. REGIONAL COMPARISON (ADM1-level-or-better location precision)
+# ============================================================
+# Regional event counts are limited to events with a named ADM1 and where_prec <= 4.
+# Coverage denominator is ALL country-period UCDP records, not only geocoded records.
+regional_df = df.copy()
+regional_df["adm_1"] = regional_df["adm_1"].astype("string").str.strip()
+regional_df.loc[regional_df["adm_1"].isin(["", "nan", "None", "<NA>"]), "adm_1"] = pd.NA
+regional_df["period"] = pd.NA
+for period_name, (y0, y1) in PERIODS.items():
+    regional_df.loc[regional_df["year"].between(y0, y1), "period"] = period_name
+regional_df = regional_df[regional_df["period"].notna()].copy()
+regional_df["region_eligible"] = regional_df["adm_1"].notna() & (regional_df["where_prec"] <= 4)
+
+coverage_rows = []
+for country in COUNTRIES:
+    for period_name, (y0, y1) in PERIODS.items():
+        all_events = regional_df[(regional_df["country"] == country) &
+                                 regional_df["year"].between(y0, y1)]
+        eligible = all_events[all_events["region_eligible"]]
+        total_n = int(all_events["id"].nunique())
+        eligible_n = int(eligible["id"].nunique())
+        coverage_rows.append({"country": country, "period": period_name,
+                              "total_events": total_n, "adm1_eligible_events": eligible_n,
+                              "coverage_share": eligible_n / total_n if total_n else np.nan})
+coverage = pd.DataFrame(coverage_rows)
+coverage.to_csv(PROCESSED / "regional_coverage.csv", index=False)
+
+regional_eligible = regional_df[regional_df["region_eligible"]].copy()
+regional_summary = (regional_eligible.groupby(["country", "period", "adm_1"])
+                    .agg(events=("id", "nunique"), deaths_best=("best", "sum"),
+                         civilian_deaths_best=("deaths_civilians", "sum"))
+                    .reset_index())
+regional_summary.to_csv(PROCESSED / "regional_comparison_2015_2025.csv", index=False)
+
+# Top five per country are selected by 2021-2025 recorded event count.
+regional_top = []
+for country in COUNTRIES:
+    latest = regional_summary[(regional_summary["country"] == country) &
+                              (regional_summary["period"] == "2021-2025")]
+    top_names = latest.nlargest(5, "events")["adm_1"].tolist()
+    for region in top_names:
+        row = {"country": country, "adm_1": region}
+        for period_name in PERIODS:
+            match = regional_summary[(regional_summary["country"] == country) &
+                                     (regional_summary["adm_1"] == region) &
+                                     (regional_summary["period"] == period_name)]
+            row[period_name] = int(match["events"].iloc[0]) if len(match) else 0
+        regional_top.append(row)
+regional_top_df = pd.DataFrame(regional_top)
+regional_top_df.to_csv(PROCESSED / "regional_top5_comparison.csv", index=False)
+print("\n--- Regional ADM1 coverage ---")
+print(coverage.to_string(index=False))
+print("\n--- Top five ADM1 regions by 2021-2025 recorded events ---")
+print(regional_top_df.to_string(index=False))
+
+# ============================================================
+# 5. UNHCR DISPLACEMENT (API -> cache -> optional manual CSV)
 # ============================================================
 API = "https://api.unhcr.org/population/v1/population/"
 POP_COLS = ["refugees", "asylum_seekers", "idps", "oip"]
@@ -231,7 +322,7 @@ if unhcr is not None:
     print("\nCorrelation (deaths vs year-on-year CHANGE in displaced stock), descriptive only:", corr)
 
 # ============================================================
-# 5. FIGURES
+# 6. FIGURES
 # ============================================================
 # Fig 1: events per year
 fig, ax = plt.subplots(figsize=(8, 4.5))
@@ -248,14 +339,15 @@ finish(fig, "fig1_events_per_year.png", f"Source: {UCDP_SRC}. Events with at lea
 fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
 for ax, c in zip(axes, COUNTRIES):
     d = yearly[yearly["country"] == c]
-    ax.fill_between(d["year"], d["deaths_low"], d["deaths_high"], alpha=0.25, color=COLORS[c], label="Low-high range")
-    ax.plot(d["year"], d["deaths_best"], marker="o", color=COLORS[c], label="Best estimate")
+    ax.fill_between(d["year"], d["deaths_low_valid_range"], d["deaths_high_valid_range"],
+                    alpha=0.25, color=COLORS[c], label="Low-high sum (valid ranges only)")
+    ax.plot(d["year"], d["deaths_best"], marker="o", color=COLORS[c], label="Best estimate (all records)")
     ax.plot(d["year"], d["deaths_best_clean"], linestyle="--", color=FG, label="Exact-date, high-clarity events only")
     ax.set_title(c); ax.set_xlabel("Year"); ax.set_xticks(range(START, END + 1, 2))
     ax.yaxis.set_major_formatter(thousands); ax.legend(frameon=False, fontsize=7)
 axes[0].set_ylabel("Estimated direct deaths")
-fig.suptitle("UCDP estimated deaths in recorded events (recorded events, not all mortality)")
-finish(fig, "fig2_deaths_by_year.png", f"Source: {UCDP_SRC}. Sum of event-level low/best/high estimates.")
+fig.suptitle("UCDP estimated direct deaths in recorded qualifying events")
+finish(fig, "fig2_deaths_by_year.png", f"Source: {UCDP_SRC}. Best estimates include all records; low/high band sums only records with low <= best <= high. These sums are not confidence intervals.")
 
 # Fig 3: deaths by type of violence
 fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
@@ -266,7 +358,7 @@ for ax, c in zip(axes, COUNTRIES):
     ax.set_title(c); ax.set_xlabel("Year"); ax.legend(frameon=False, fontsize=7)
     ax.yaxis.set_major_formatter(thousands)
 axes[0].set_ylabel("Best-estimate deaths")
-fig.suptitle("UCDP deaths by type of violence (type 3 = armed actor against unarmed civilians)")
+fig.suptitle("UCDP deaths by type of violence (type 3 = one-sided violence against civilians)")
 finish(fig, "fig3_deaths_by_type.png", f"Source: {UCDP_SRC}.")
 
 # Fig 2b: stricter subset only, linear scale (readable even when one year dominates Fig 2)
@@ -276,8 +368,8 @@ for ax, c in zip(axes, COUNTRIES):
     ax.bar(d["year"], d["deaths_best_clean"], color=COLORS[c])
     ax.set_title(c); ax.set_xlabel("Year"); ax.set_xticks(range(START, END + 1, 2)); ax.yaxis.set_major_formatter(thousands)
 axes[0].set_ylabel("Best-estimate deaths")
-fig.suptitle("Deaths in exact-date, high-clarity events only (a strict robustness subset)")
-finish(fig, "fig2b_deaths_clean_only.png", f"Source: {UCDP_SRC}. Excludes events with imprecise dates or aggregated reporting, and is not an alternative total.")
+fig.suptitle("Deaths in exact-date, high-clarity events only (project-defined robustness subset)")
+finish(fig, "fig2b_deaths_clean_only.png", f"Source: {UCDP_SRC}. Subset defined as date_prec = 1 and event_clarity = 1; not an official UCDP score or a total-death estimate.")
 
 # Fig 6: geographic heat map (hexagonal density of event locations)
 fig, axes = plt.subplots(1, 3, figsize=(15, 5))
@@ -310,6 +402,46 @@ for c in COUNTRIES:
     for sp in ax.spines.values():
         sp.set_visible(False)
     finish(fig, f"fig7_heatmap_{c.lower()}.png", f"Source: {UCDP_SRC}. Events with at least 1 direct death; events with no state recorded are omitted.")
+
+# Fig 9: one three-panel, publication-ready top-five regional comparison.
+fig, axes = plt.subplots(1, 3, figsize=(16, 7), sharex=False)
+period_colors = {"2015-2019": "#9aa5b1", "2021-2025": "#245b8f"}
+for ax, country in zip(axes, COUNTRIES):
+    cov = coverage[coverage["country"] == country].set_index("period")
+    top = regional_top_df[regional_top_df["country"] == country].copy()
+    if top.empty:
+        ax.text(0.5, 0.5, "No eligible ADM1 records", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title(country)
+        continue
+    top = top.sort_values("2021-2025", ascending=True)
+    y = np.arange(len(top))
+    h = 0.36
+    ax.barh(y - h/2, top["2015-2019"], height=h, color=period_colors["2015-2019"], label="2015-2019")
+    ax.barh(y + h/2, top["2021-2025"], height=h, color=period_colors["2021-2025"], label="2021-2025")
+    ax.set_yticks(y)
+    ax.set_yticklabels(top["adm_1"])
+    ax.set_xlabel("Recorded UCDP events")
+    ax.set_title(country, loc="left", fontweight="bold")
+    ax.xaxis.set_major_formatter(thousands)
+    xmax = max(float(top["2015-2019"].max()), float(top["2021-2025"].max()), 1.0)
+    ax.set_xlim(0, xmax * 1.22)
+    for yi, v in zip(y - h/2, top["2015-2019"]):
+        ax.text(v + xmax * 0.025, yi, f"{int(v):,}", va="center", fontsize=8)
+    for yi, v in zip(y + h/2, top["2021-2025"]):
+        ax.text(v + xmax * 0.025, yi, f"{int(v):,}", va="center", fontsize=8)
+    old_cov = cov.loc["2015-2019", "coverage_share"] if "2015-2019" in cov.index else np.nan
+    new_cov = cov.loc["2021-2025", "coverage_share"] if "2021-2025" in cov.index else np.nan
+    ax.text(0, -0.19, f"ADM1-eligible coverage: {old_cov:.1%} → {new_cov:.1%}",
+            transform=ax.transAxes, fontsize=8, color="gray")
+    ax.grid(axis="x", alpha=0.2)
+    ax.set_axisbelow(True)
+from matplotlib.patches import Patch
+fig.legend(handles=[Patch(facecolor=period_colors["2015-2019"], label="2015-2019"),
+                    Patch(facecolor=period_colors["2021-2025"], label="2021-2025")],
+           frameon=False, loc="upper center", bbox_to_anchor=(0.5, 0.92), ncol=2, fontsize=9)
+fig.suptitle("Top five ADM1 regions by recorded events in 2021-2025", y=0.99, fontsize=15, fontweight="bold")
+finish(fig, "fig9_regional_comparison_top5.png",
+       f"Source: {UCDP_SRC}. Top five selected by 2021-2025 counts. ADM1 comparison includes named regions with where_prec <= 4; coverage differs by country and period. Counts are recorded events, not all incidents.")
 
 if unhcr is not None:
     # Fig 4: displaced stock by component
@@ -357,7 +489,7 @@ if unhcr is not None:
            f"Sources: {UCDP_SRC}; {UNHCR_SRC}. Few data points, different measures; no causal inference.")
 
 # ============================================================
-# 6. AUTO-GENERATED RESULTS (every number below is computed from the data)
+# 7. AUTO-GENERATED RESULTS (every number below is computed from the data)
 # ============================================================
 def fmt(x):
     return f"{int(x):,}"
@@ -366,7 +498,8 @@ def fmt(x):
 L = ["# Results summary (auto-generated by analysis.py)", "",
      f"Sources: {UCDP_SRC}" + (f"; {UNHCR_SRC}." if unhcr is not None else "."),
      f"Countries: {', '.join(COUNTRIES)}. Years: {START}-{END}.",
-     "UCDP events require at least 1 direct death; deaths are a recorded events, not all mortality.", ""]
+     "UCDP GED records qualifying organized-violence events with at least one direct death. Fatality estimates describe recorded events; they are not a lower bound on all mortality.",
+     f"Fatality-range validation: {quality['invalid_range_records_union']:,} records flagged where low > best or best > high; see data/processed/fatality_estimate_validation.csv.", ""]
 for c in COUNTRIES:
     d = yearly[yearly["country"] == c].set_index("year")
     sub = df[df["country"] == c]
@@ -377,7 +510,8 @@ for c in COUNTRIES:
     py, share, lowq = concentration[c]
     L += [f"## {c}", "",
           f"- UCDP recorded events: {fmt(d['events'].sum())}; best-estimate deaths: {fmt(tb)} "
-          f"(summed low {fmt(d['deaths_low'].sum())}, high {fmt(d['deaths_high'].sum())}).",
+          f"(valid-range-only low/high sums: {fmt(d['deaths_low_valid_range'].sum())} to {fmt(d['deaths_high_valid_range'].sum())}; "
+          f"{fmt(d['valid_range_events'].sum())} events with internally consistent ranges).",
           f"- Peak year by events: {int(d['events'].idxmax())} ({fmt(d['events'].max())}). "
           f"Peak year by deaths: {int(d['deaths_best'].idxmax())} ({fmt(d['deaths_best'].max())}).",
           f"- {START}: {fmt(d.loc[START, 'deaths_best'])} deaths in {fmt(d.loc[START, 'events'])} events. "
@@ -398,12 +532,17 @@ for c in COUNTRIES:
                   f"r = {corr[c][0]:.2f} (n = {corr[c][1]} years). Descriptive only: tiny sample, different measures, no causal claim."]
     L.append("")
 L += ["## Data quality (UCDP, all three countries pooled)", "",
-      f"- Duplicate event ids: {quality['duplicate_ids']}. Rows with low > best: {quality['low_gt_best']}; best > high: {quality['best_gt_high']} "
-      "(kept; the codebook says lower-clarity events can have inconsistent estimate ranges).",
+      f"- Duplicate event ids: {quality['duplicate_ids']}. Rows with low > best: {quality['low_gt_best']}; best > high: {quality['best_gt_high']}; "
+      f"unique records flagged (union): {quality['invalid_range_records_union']}. All flagged records are exported to data/processed/fatality_estimate_validation.csv.",
+      f"- Valid internal ranges (low <= best <= high): {quality['valid_range_records']:,}; low/high sums in figures use only these records. Best-estimate totals still include all recorded events.",
       f"- Events with clarity 2 (aggregated reporting): {quality['clarity2_share']:.1%}; region-level or coarser location: "
       f"{quality['coarse_location_share']:.1%}; date not exact: {quality['inexact_date_share']:.1%}.", "",
+      "## Regional comparison (ADM1-level-or-better location precision)", "",
+      "The comparison chart selects each country's five ADM1 regions with the most recorded events in 2021-2025 and compares counts with 2015-2019. The year 2020 is excluded.",
+      "Regional counts include only events with a named ADM1 and where_prec <= 4. Coverage is calculated against all UCDP events in each country-period; it is not equivalent across countries.",
+      "See data/processed/regional_comparison_2015_2025.csv, regional_top5_comparison.csv and regional_coverage.csv.", "",
       "## Limits on interpretation", "",
-      "- Changes are changes in UCDP-*recorded* events and deaths; reporting access can shift counts independently of violence.",
+      "- Changes are changes in UCDP-recorded qualifying events and estimated direct deaths; reporting access can shift counts independently of violence. These estimates are not a lower bound on all mortality.",
       "- UCDP counts direct deaths only and excludes violence without a recorded death. It says nothing about disease, hunger or unreported deaths.",
       "- UNHCR figures are year-end stocks (people displaced at that date), UCDP figures are flows during the year. Displacement also has non-violence causes (e.g. floods, drought).",
       "- UNHCR's IDP figures cover only the populations UNHCR counts; they are not a full national IDP total.",
@@ -427,15 +566,19 @@ for c in COUNTRIES:
             y1 = int(u.index.max())
             line += f" UNHCR reports {fmt(u.loc[y1, 'displaced_total'])} people displaced from {c} at end of {y1}."
     P.append(line)
-P += ["", "Caveats I'm keeping front and centre: some years' death totals include aggregated, imprecisely dated estimates and are far more uncertain, so I headline event counts and a stricter subset and show ranges in the repo; UCDP counts only recorded events with at least one direct death (not an estimate of all mortality); "
-      "UNHCR figures are year-end stocks, not new displacement; the two aren't directly comparable and I make no causal claims. "
-      "The data contains nothing on victims' religion, so I make no claims about religious targeting.", "",
-      "Next: sub-national (state/region) analysis and a closer look at data quality.", "",
-      "Code and methods: [GitHub link]  #DataScience #Humanitarian #OpenData #Python"]
+P += ["", "Regional comparison (ADM1-level-or-better recorded events; 2015-2019 vs 2021-2025):"]
+for country in COUNTRIES:
+    top = regional_top_df[regional_top_df["country"] == country].sort_values("2021-2025", ascending=False)
+    if len(top):
+        r = top.iloc[0]
+        P.append(f"- {country}: {r['adm_1']} had the most recorded events among the top-five regions in 2021-2025 ({int(r['2021-2025']):,}, compared with {int(r['2015-2019']):,} in 2015-2019).")
+P += ["", "Important limitations: regional counts include only events with a named ADM1 and location precision of ADM1 or better; geographic coverage varies by country and period. UCDP fatality estimates refer to recorded qualifying events, not all mortality. The validation report separately exports records where low/best/high estimates are internally inconsistent. UNHCR figures are year-end stocks, not new displacement; these datasets are not directly comparable and I make no causal claims.",
+      "", "The data does not record victims' religion, so I make no claims about religious targeting.", "",
+      "Code and methods: https://github.com/adonaimbuga/mapping-humanitarian-harm  #DataScience #Humanitarian #OpenData #Python"]
 (REPORT / "linkedin_post_draft.md").write_text("\n".join(P), encoding="utf-8")
 
 R = ["# Mapping Humanitarian Harm: Recorded Organized Violence and Forced Displacement in Nigeria, Sudan and Ethiopia, 2015-2025", "",
-     "*Independent research, version 1.0. DRAFT: sections marked [YOUR TURN] need your own interpretation.*", "",
+     "*Independent research, version 1.2. DRAFT: sections marked [YOUR TURN] need your own interpretation.*", "",
      "## 1. Objective", "",
      "To describe how UCDP-recorded organized-violence events and estimated fatalities have changed, how they sit alongside UNHCR displacement statistics, "
      "and what this implies for how humanitarian actors should use such data.", "",
@@ -447,10 +590,10 @@ R = ["# Mapping Humanitarian Harm: Recorded Organized Violence and Forced Displa
 R += [ln.replace("## ", "### ", 1) if ln.startswith("## ") else ln for ln in L[5:]]
 R += ["", "[YOUR TURN] In 3-4 sentences: what are the two or three clearest patterns in the figures, and which patterns are not robust to the stricter subset?", "",
       "## 4. Figures", "",
-      "See `figures/`: events (fig1), deaths with uncertainty (fig2, fig2b), type of violence (fig3), displacement (fig4, fig5), location density (fig6), state-by-year heat maps (fig7), events vs displacement change (fig8). "
+      "See `figures/`: events (fig1), deaths and validated-range band (fig2), type of violence (fig3), displacement (fig4, fig5), location density (fig6), state-by-year heat maps (fig7), events vs displacement change (fig8), and top-five regional comparison (fig9). "
       "[YOUR TURN] Under each figure: what is measured, what pattern, what it can and cannot support.", "",
       "## 5. Implications for data use (edit these to match what you found)", "",
-      "- Event counts and fatality *ranges* should be reported alongside single death totals, because some years are dominated by a few aggregated, imprecisely dated estimates.",
+      "- Report fatality estimates with their data-quality context. The low/high band includes only records satisfying low <= best <= high; it is a sum of event-level estimates, not a statistical confidence interval.",
       "- Violence data (a flow during the year) and displacement data (a year-end stock) answer different questions and should be monitored together, not substituted for each other.",
       "- Both datasets are published with a lag and depend on reporting access, so they complement, rather than replace, real-time needs assessments in the field.", "",
       "## 6. References", "",
@@ -459,4 +602,11 @@ R += ["", "[YOUR TURN] In 3-4 sentences: what are the two or three clearest patt
       "- UNHCR Refugee Data Finder / Refugee Statistics API: https://api.unhcr.org/docs/refugee-statistics.html"]
 (REPORT / "report_draft.md").write_text("\n".join(R), encoding="utf-8")
 
-print("\nDone. Open report/RESULTS.md, report/report_draft.md, report/linkedin_post_draft.md and the figures/ folder.")
+print("\nDone. Outputs:")
+print("  - figures/fig9_regional_comparison_top5.png")
+print("  - data/processed/fatality_estimate_validation.csv")
+print("  - data/processed/regional_comparison_2015_2025.csv")
+print("  - data/processed/regional_top5_comparison.csv")
+print("  - data/processed/regional_coverage.csv")
+print("  - report/RESULTS.md, report/report_draft.md, report/linkedin_post_draft.md")
+print("Review the validation CSV and report before publishing fatality figures.")
